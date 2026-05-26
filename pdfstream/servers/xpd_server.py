@@ -234,9 +234,31 @@ class XPDServer:
         if self._publisher:
             self._publisher("start", new_start)
 
+        dark_state = {"image": None}
+        dark_checked = [False]
+        handler_ref = {"handler": None}
+
         # Create image processing callback
         def on_image(image: np.ndarray, scalar_data: dict, seq_num: int):
             io.server_message(f"Processing frame {seq_num}, shape={image.shape}")
+
+            if not dark_checked[0]:
+                dark_checked[0] = True
+                image_key = handler_ref["handler"].image_key if handler_ref["handler"] else None
+                if image_key:
+                    try:
+                        dark_state["image"] = from_start.query_dk_img(
+                            start_doc,
+                            db=self.tiled_client,
+                            dk_id_key=config.dk_id_key,
+                            det_name=image_key,
+                        )
+                        io.server_message(
+                            f"Read dark image for detector '{image_key}', "
+                            f"shape={np.asarray(dark_state['image']).shape}"
+                        )
+                    except ValueNotFoundError as error:
+                        io.server_message(f"Failed to find the dark: {error}")
 
             # Get units for independent variables from scalar data keys
             indep2unit = {k: "" for k in indeps if k in scalar_data}
@@ -254,7 +276,7 @@ class XPDServer:
                 ai=ai,
                 user_mask=config.user_mask,
                 auto_mask=config.auto_mask,
-                dk_img=None,  # TODO: dark image lookup from tiled
+                dk_img=dark_state["image"],
                 integ_setting=config.integ_setting,
                 mask_setting=config.mask_setting,
                 pdfgetx_setting=dict(**bt_info, **config.trans_setting),
@@ -333,6 +355,7 @@ class XPDServer:
             run, on_image=on_image_wrapper, on_complete=on_complete,
             num_points=num_points, stream_name="primary"
         )
+        handler_ref["handler"] = handler
         handler.start()
 
         io.server_message(f"Run '{uid}': done, image_key='{handler.image_key}'")

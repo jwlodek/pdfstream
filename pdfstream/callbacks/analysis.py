@@ -636,13 +636,13 @@ class VisFactory:
         visualizers = self.config.get_visualizers()
         # images
         if "dk_sub_image" in visualizers:
-            self.cb_lst.append(
-                MyLiveImage("dk_sub_image", **self.config.vis_dk_sub_image)
-            )
+            cb = MyLiveImage("dk_sub_image", **self.config.vis_dk_sub_image)
+            self.cb_lst.append(cb)
+            cb.show()
         if "masked_image" in visualizers:
-            self.cb_lst.append(
-                LiveMaskedImage("dk_sub_image", "mask", **self.config.vis_masked_image)
-            )
+            cb = LiveMaskedImage("dk_sub_image", "mask", **self.config.vis_masked_image)
+            self.cb_lst.append(cb)
+            cb.show()
         # one dimensional array waterfall
         for xfield, yfield, tag, vis_config in [
             ("chi_2theta", "chi_I", "chi_2theta", self.config.vis_2theta),

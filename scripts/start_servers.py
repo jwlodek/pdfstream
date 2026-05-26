@@ -142,7 +142,7 @@ port = {ANALYZED_OUT_PORT}
 prefix = {ANALYZED_PREFIX}
 
 [VISUALIZATION]
-visualizers = dk_sub_image,masked_image,chi,iq,sq,fq,gr,chi_max,chi_argmax,gr_max,gr_argmax
+visualizers = dk_sub_image
 """
 
 
