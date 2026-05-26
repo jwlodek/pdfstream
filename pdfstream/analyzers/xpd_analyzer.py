@@ -4,7 +4,7 @@ from bluesky_tiled_plugins import BlueskyRun
 from tiled.client import from_uri
 
 from pdfstream.analyzers.base import AnalyzerConfig, Analyzer
-from pdfstream.servers.xpd_server import XPDRouter, XPDConfig
+from pdfstream.servers.xpd_server import XPDConfig
 
 
 class XPDAnalyzerConfig(XPDConfig, AnalyzerConfig):
@@ -12,9 +12,12 @@ class XPDAnalyzerConfig(XPDConfig, AnalyzerConfig):
     pass
 
 
-class XPDAnalyzer(XPDRouter, Analyzer):
-    """The class to process the XPD data to PDF data. """
-    pass
+class XPDAnalyzer(Analyzer):
+    """The class to process the XPD data to PDF data."""
+
+    def __init__(self, config: XPDAnalyzerConfig):
+        super().__init__()
+        self.config = config
 
 
 def replay(run) -> tp.Tuple[XPDAnalyzerConfig, XPDAnalyzer]:

@@ -1,153 +1,155 @@
-"""Subscribe to a tiled dataset stream to receive data as it is written."""
+"""Read data from a tiled run's stream and dispatch frames to a processor."""
 import time
-import uuid
 
 import numpy as np
-from bluesky.callbacks import CallbackBase
 
 from pdfstream.io import server_message
 
 
-class TiledSubscriber(CallbackBase):
-    """A callback that subscribes to a tiled dataset using tiled's streaming API.
+class TiledStreamHandler:
+    """Read image data from a tiled run's stream and process each frame.
 
-    Instead of filling event documents after the fact, this subscriber uses tiled's
-    built-in streaming support (``node.subscribe()`` + ``new_data`` callbacks) to receive
-    data as it is written to the specified data_key under the primary stream.
-
-    On each ``new_data`` update, it emits a synthetic event document downstream containing
-    the array data.
+    Reads data directly from the tiled dataset (synchronous). Designed to be
+    called from a background thread. Waits for the stream to become available,
+    identifies the 2D image key from stream metadata, reads all frames, and
+    calls ``on_image`` for each one.
 
     Parameters
     ----------
-    tiled_client :
-        A tiled client connected to the raw data catalog.
-    data_key :
-        The name of the dataset under the stream to subscribe to (e.g. "pe1_image").
+    run :
+        A tiled run client (already resolved, e.g. ``tiled_client[uid]``).
+    on_image :
+        Callback function called for each image frame. Signature:
+        ``on_image(image: np.ndarray, scalar_data: dict, seq_num: int)``
+    on_complete :
+        Optional callback called after all frames have been processed.
+    num_points :
+        Expected number of frames. Used to wait for all data before reading.
     stream_name :
-        The stream name to subscribe to. Default is "primary".
-    max_retries :
-        Maximum number of retries when looking up the run in tiled.
-    retry_delay :
-        Seconds to wait between retries.
+        The stream name to read from. Default is "primary".
+    poll_interval :
+        Seconds to wait between checks when waiting for data. Default 1.0.
+    timeout :
+        Maximum seconds to wait for the stream/data to appear. Default 30.
     """
 
-    def __init__(self, tiled_client, data_key, stream_name="primary",
-                 max_retries=20, retry_delay=1.0):
-        super().__init__()
-        self.tiled_client = tiled_client
-        self.data_key = data_key
+    def __init__(self, run, on_image, on_complete=None, num_points=None,
+                 stream_name="primary", poll_interval=1.0, timeout=30):
+        self.run = run
+        self.on_image = on_image
+        self.on_complete = on_complete
+        self._num_points = num_points
         self.stream_name = stream_name
-        self._run = None
-        self._uid = None
-        self._desc_uid = None
-        self._subscribers = []
-        self._max_retries = max_retries
-        self._retry_delay = retry_delay
-        self._subscription = None
+        self._poll_interval = poll_interval
+        self._timeout = timeout
+        self._image_key = None
+        self._scalar_keys = []
         self._seq_num = 0
 
-    def subscribe(self, callback):
-        """Subscribe a callback to receive documents."""
-        self._subscribers.append(callback)
+    def start(self):
+        """Wait for the stream, read data, and process all frames.
 
-    def _emit(self, name, doc):
-        """Forward a document to all subscribers."""
-        for cb in self._subscribers:
-            cb(name, doc)
-
-    def _lookup_run(self):
-        """Try to look up the current run in tiled, with retries."""
-        for attempt in range(self._max_retries):
-            try:
-                self._run = self.tiled_client[self._uid]
-                server_message(f"TiledSubscriber: found run '{self._uid}' on attempt {attempt + 1}")
-                return True
-            except KeyError:
-                if attempt < self._max_retries - 1:
-                    time.sleep(self._retry_delay)
-        server_message(f"TiledSubscriber: FAILED to find run '{self._uid}' after {self._max_retries} attempts")
-        self._run = None
-        return False
-
-    def _on_new_data(self, update):
-        """Handle a new_data update from the tiled streaming subscription."""
-        self._seq_num += 1
-        arr = np.asarray(update.data())
-        server_message(f"TiledSubscriber: received '{self.data_key}' seq_num={self._seq_num} "
-                       f"shape={arr.shape}")
-        event_doc = {
-            "uid": str(uuid.uuid4()),
-            "descriptor": self._desc_uid,
-            "seq_num": self._seq_num,
-            "time": time.time(),
-            "data": {self.data_key: arr},
-            "timestamps": {self.data_key: time.time()},
-            "filled": {self.data_key: True},
-        }
-        self._emit("event", event_doc)
-
-    def _start_subscription(self):
-        """Subscribe to the dataset in tiled using the streaming API, with retries."""
-        for attempt in range(self._max_retries):
-            try:
-                # Refresh the run to pick up newly ingested streams
-                self._run = self.tiled_client[self._uid]
-                stream = self._run[self.stream_name]
-                if stream is None:
-                    raise KeyError(f"Stream '{self.stream_name}' not yet available")
-                dataset = stream[self.data_key]
-                if dataset is None:
-                    raise KeyError(f"Dataset '{self.data_key}' not yet available")
-                self._subscription = dataset.subscribe()
-                self._subscription.new_data.add_callback(self._on_new_data)
-                # Start from 0 to catch up on any data written before we subscribed
-                self._subscription.start_in_thread(0)
-                server_message(f"TiledSubscriber: streaming '{self.data_key}' from "
-                               f"run '{self._uid}' stream '{self.stream_name}' "
-                               f"(attempt {attempt + 1})")
-                return
-            except (KeyError, TypeError) as e:
-                if attempt < self._max_retries - 1:
-                    server_message(f"TiledSubscriber: stream/dataset not ready, "
-                                   f"retrying ({attempt + 1}/{self._max_retries}): {e}")
-                    time.sleep(self._retry_delay)
-                else:
-                    server_message(f"TiledSubscriber: FAILED to start subscription "
-                                   f"after {self._max_retries} attempts: {e}")
-
-    def start(self, doc):
-        self._uid = doc["uid"]
-        self._run = None
-        self._seq_num = 0
-        self._subscription = None
-        self._emit("start", doc)
-
-        # Look up the run in tiled
-        if not self._lookup_run():
-            server_message("TiledSubscriber: cannot proceed without run in tiled")
+        This method blocks until all frames are processed or timeout is reached.
+        Call from a background thread.
+        """
+        stream = self._wait_for_stream()
+        if stream is None:
             return
 
-    def descriptor(self, doc):
-        if doc.get("name", "primary") == self.stream_name:
-            self._desc_uid = doc["uid"]
-        self._emit("descriptor", doc)
+        self._discover_keys(stream)
+        if not self._image_key:
+            server_message("TiledStreamHandler: no image key found, nothing to process")
+            return
 
-        # Start the tiled streaming subscription after we have the descriptor
-        if self._desc_uid and self._subscription is None and self._run is not None:
-            self._start_subscription()
+        self._read_and_process(stream)
 
-    def event(self, doc):
-        # Events from ZMQ are ignored — data comes from the tiled stream instead
+        if self.on_complete:
+            self.on_complete()
+
+    def _wait_for_stream(self):
+        """Wait for the run's stream to be available. Returns stream or None on timeout."""
+        deadline = time.time() + self._timeout
+        while time.time() < deadline:
+            try:
+                stream = self.run[self.stream_name]
+                if stream is not None:
+                    return stream
+            except (KeyError, TypeError):
+                pass
+            time.sleep(self._poll_interval)
+        server_message(f"TiledStreamHandler: timeout waiting for stream '{self.stream_name}'")
+        return None
+
+    def _discover_keys(self, stream):
+        """Identify image vs scalar keys from the stream metadata."""
+        meta = dict(stream.metadata)
+        data_keys = set(meta.get("data_keys", {}).keys())
+        if not data_keys:
+            data_keys = set(stream.keys())
+
+        for key in data_keys:
+            try:
+                dataset = stream[key]
+                shape = dataset.structure().shape
+                if len(shape) >= 2 and self._image_key is None:
+                    self._image_key = key
+                else:
+                    self._scalar_keys.append(key)
+            except (KeyError, TypeError):
+                pass
+
+        server_message(f"TiledStreamHandler: image key = '{self._image_key}', "
+                       f"scalar keys = {self._scalar_keys}")
+
+    def _read_and_process(self, stream):
+        """Read all image frames from the stream and process them."""
+        dataset = stream[self._image_key]
+
+        # Wait for expected data to be written
+        expected = self._num_points or 1
+        deadline = time.time() + self._timeout
+        while time.time() < deadline:
+            shape = dataset.structure().shape
+            if shape[0] >= expected:
+                break
+            time.sleep(self._poll_interval)
+
+        # Read all image data at once
+        images = np.asarray(dataset.read())
+        server_message(f"TiledStreamHandler: read {len(images)} frame(s) from '{self._image_key}'")
+
+        # Read scalar data if available
+        scalar_data = {}
+        for key in self._scalar_keys:
+            try:
+                scalar_data[key] = np.asarray(stream[key].read())
+            except (KeyError, TypeError):
+                pass
+
+        # Process each frame
+        for i in range(len(images)):
+            self._seq_num = i + 1
+            image = images[i]
+            # Squeeze to 2D (e.g. (1, H, W) -> (H, W))
+            while image.ndim > 2:
+                image = image.squeeze(axis=0)
+
+            # Get scalar values for this frame
+            frame_scalars = {}
+            for key, arr in scalar_data.items():
+                if i < len(arr):
+                    frame_scalars[key] = arr[i]
+
+            server_message(f"TiledStreamHandler: processing frame {self._seq_num}, "
+                           f"shape={image.shape}")
+            self.on_image(image, frame_scalars, self._seq_num)
+
+        server_message(f"TiledStreamHandler: all {self._seq_num} frame(s) processed")
+
+    @property
+    def image_key(self):
+        return self._image_key
+
+    def stop(self):
+        """No-op for compatibility. Synchronous handler has nothing to disconnect."""
         pass
-
-    def stop(self, doc):
-        if self._subscription is not None:
-            self._subscription.disconnect()
-            server_message("TiledSubscriber: subscription disconnected")
-            self._subscription = None
-        self._emit("stop", doc)
-        self._run = None
-        self._uid = None
-        self._desc_uid = None
-        server_message("TiledSubscriber: run complete")

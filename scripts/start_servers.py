@@ -1,17 +1,19 @@
 #!/usr/bin/env python
-"""Start up xpd_server, xpdsave_server, and xpdvis_server on localhost.
+"""Start the pdfstream xpd_server and optionally save/vis servers.
 
-Each server runs in its own process. The xpd_server listens for raw data on
-the raw proxy port, processes it, and publishes analyzed results through a
-second ZMQ proxy. The save and vis servers subscribe to that analyzed proxy.
+The xpd_server subscribes to the tiled catalog via streaming (websocket). When new
+runs appear, it subscribes to their primary stream datasets and processes image data
+through the PDF pipeline. No ZMQ proxy is needed between data collection and analysis.
+
+Analyzed results are published via ZMQ to downstream servers (save, vis) which still
+use the ZMQ RemoteDispatcher pattern.
 
 Port assignments (all on localhost):
-    5568 - raw data proxy OUT -> xpd_server listens here
     5567 - analyzed proxy IN  -> xpd_server Publisher connects here
     5566 - analyzed proxy OUT -> xpdsave/xpdvis servers listen here
 
 Usage:
-    # Use default configs (no arguments required):
+    # Start with default config (subscribes to tiled at localhost:8008):
     python scripts/start_servers.py
 
     # Provide your own configs:
@@ -19,6 +21,9 @@ Usage:
 
     # Skip individual servers:
     python scripts/start_servers.py --no-save --no-vis
+
+    # Print the default configs to stdout:
+    python scripts/start_servers.py --print-config
 """
 import argparse
 import logging
@@ -27,14 +32,12 @@ import os
 import signal
 import sys
 import tempfile
-import time
 import warnings
 from pathlib import Path
 
 logger = logging.getLogger("pdfstream.servers")
 
 # Default port assignments
-RAW_PROXY_PORT = 5568       # proxy publishes raw data here; xpd_server subscribes
 ANALYZED_IN_PORT = 5567     # analyzed proxy IN: xpd_server Publisher connects here
 ANALYZED_OUT_PORT = 5566    # analyzed proxy OUT: save/vis servers subscribe here
 HOST = "localhost"
@@ -55,14 +58,9 @@ version = 1.0.0
 [FUNCTIONALITY]
 do_calibration = True
 dump_to_db = False
-export_files = False
+export_files = True
 visualize_data = False
 send_messages = True
-
-[LISTEN TO]
-host = {HOST}
-port = {RAW_PROXY_PORT}
-prefix = raw
 
 [PUBLISH TO]
 host = {HOST}
@@ -85,7 +83,6 @@ bkgd_sample_name_key = bkgd_sample_name
 sample_name_key = sample_name
 detector_key = detector
 calibrant_key = sample_composition
-data_key = xsp
 
 [CALIBRATION]
 calib_base = {DEFAULT_CALIB_DIR}
@@ -158,20 +155,17 @@ def _write_default_config(tmpdir, name, content):
 
 
 def run_analyzed_proxy():
-    """Run a ZMQ proxy for analyzed data (Publisher → Proxy → RemoteDispatchers)."""
-    logger.debug("Importing bluesky.callbacks.zmq.Proxy")
+    """Run a ZMQ proxy for analyzed data (Publisher -> Proxy -> RemoteDispatchers)."""
     from bluesky.callbacks.zmq import Proxy
-    logger.info(f"Analyzed proxy binding in={HOST}:{ANALYZED_IN_PORT} out={HOST}:{ANALYZED_OUT_PORT}")
     proxy = Proxy(
         in_address=(HOST, ANALYZED_IN_PORT),
         out_address=(HOST, ANALYZED_OUT_PORT),
     )
-    logger.debug("Analyzed proxy entering event loop")
     proxy.start()
 
 
 def run_xpd_server(cfg_file):
-    """Run the XPD analysis server."""
+    """Run the XPD analysis server (subscribes to tiled catalog)."""
     warnings.simplefilter("ignore")
     logger.debug(f"Loading xpd_server config from: {cfg_file}")
     from pdfstream.servers.xpd_server import XPDServerConfig, XPDServer
@@ -181,10 +175,7 @@ def run_xpd_server(cfg_file):
                 f"export={config.functionality.get('export_files')}, "
                 f"visualize={config.functionality.get('visualize_data')}")
     server = XPDServer(config)
-    if config.functionality["visualize_data"]:
-        logger.debug("Installing Qt kicker for xpd_server visualization")
-        server.install_qt_kicker()
-    logger.info("xpd_server starting event loop")
+    logger.info("xpd_server starting — watching tiled catalog for new runs")
     server.start()
 
 
@@ -202,7 +193,7 @@ def run_save_server(cfg_file):
 
 
 def run_vis_server(cfg_file):
-    """Run the XPD visualization server."""
+    """Run the XPD vis server."""
     warnings.simplefilter("ignore")
     logger.debug(f"Loading xpdvis_server config from: {cfg_file}")
     from pdfstream.servers.xpdvis_server import XPDVisServerConfig, XPDVisServer
@@ -210,7 +201,6 @@ def run_vis_server(cfg_file):
     config.read(cfg_file)
     logger.info("xpdvis_server config loaded successfully")
     server = XPDVisServer(config)
-    logger.debug("Installing Qt kicker for xpdvis_server")
     server.install_qt_kicker()
     logger.info("xpdvis_server starting event loop")
     server.start()
@@ -218,7 +208,7 @@ def run_vis_server(cfg_file):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Start pdfstream analysis servers on localhost with sensible defaults."
+        description="Start pdfstream analysis server (watches tiled catalog for new runs)."
     )
     parser.add_argument("--xpd-config", default=None,
                         help="Path to the xpd_server .ini config file (generated if omitted).")
@@ -228,8 +218,8 @@ def main():
                         help="Path to the xpdvis_server .ini config (generated if omitted).")
     parser.add_argument("--no-save", action="store_true", help="Skip starting the save server.")
     parser.add_argument("--no-vis", action="store_true", help="Skip starting the vis server.")
-    parser.add_argument("--print-configs", action="store_true",
-                        help="Print the default configs to stdout and exit (useful as a starting point).")
+    parser.add_argument("--print-config", action="store_true",
+                        help="Print the default configs to stdout and exit.")
     parser.add_argument("-v", "--verbose", action="count", default=0,
                         help="Increase verbosity (-v for INFO, -vv for DEBUG).")
     args = parser.parse_args()
@@ -248,7 +238,7 @@ def main():
     )
     logger.debug(f"Verbosity level: {args.verbose} (log_level={logging.getLevelName(log_level)})")
 
-    if args.print_configs:
+    if args.print_config:
         print("=" * 60)
         print("  xpd_server.ini")
         print("=" * 60)
@@ -270,7 +260,6 @@ def main():
     xpd_cfg = args.xpd_config or _write_default_config(tmpdir, "xpd_server", _default_xpd_config())
     save_cfg = args.save_config or _write_default_config(tmpdir, "xpdsave_server", _default_save_config())
     vis_cfg = args.vis_config or _write_default_config(tmpdir, "xpdvis_server", _default_vis_config())
-    logger.debug(f"Config paths: xpd={xpd_cfg}, save={save_cfg}, vis={vis_cfg}")
 
     if not args.xpd_config:
         print(f"Using generated xpd config:  {xpd_cfg}")
@@ -281,56 +270,40 @@ def main():
 
     processes = []
 
-    # Start the analyzed data proxy first (Publisher connects to in_port, subscribers to out_port)
+    # Start the analyzed data proxy (Publisher -> Proxy -> RemoteDispatchers)
     if not args.no_save or not args.no_vis:
         print(f"\nStarting analyzed proxy   in={HOST}:{ANALYZED_IN_PORT}  out={HOST}:{ANALYZED_OUT_PORT}")
         p_proxy = multiprocessing.Process(target=run_analyzed_proxy, name="analyzed_proxy", daemon=True)
         p_proxy.start()
         processes.append(p_proxy)
-        logger.info(f"Analyzed proxy process started (pid={p_proxy.pid})")
 
-    print(f"Starting xpd_server      listening={HOST}:{RAW_PROXY_PORT}  publishing={HOST}:{ANALYZED_IN_PORT}")
-    logger.debug(f"xpd_server config: {xpd_cfg}")
+    print(f"Starting xpd_server      (tiled streaming, publishing to {HOST}:{ANALYZED_IN_PORT})")
     p_xpd = multiprocessing.Process(target=run_xpd_server, args=(xpd_cfg,), name="xpd_server")
     p_xpd.start()
     processes.append(p_xpd)
-    logger.info(f"xpd_server process started (pid={p_xpd.pid})")
 
     if not args.no_save:
         print(f"Starting xpdsave_server  listening={HOST}:{ANALYZED_OUT_PORT}")
-        logger.debug(f"xpdsave_server config: {save_cfg}")
         p_save = multiprocessing.Process(target=run_save_server, args=(save_cfg,), name="xpdsave_server")
         p_save.start()
         processes.append(p_save)
-        logger.info(f"xpdsave_server process started (pid={p_save.pid})")
-    else:
-        logger.info("Skipping xpdsave_server (--no-save)")
 
     if not args.no_vis:
         print(f"Starting xpdvis_server   listening={HOST}:{ANALYZED_OUT_PORT}")
-        logger.debug(f"xpdvis_server config: {vis_cfg}")
         p_vis = multiprocessing.Process(target=run_vis_server, args=(vis_cfg,), name="xpdvis_server")
         p_vis.start()
         processes.append(p_vis)
-        logger.info(f"xpdvis_server process started (pid={p_vis.pid})")
-    else:
-        logger.info("Skipping xpdvis_server (--no-vis)")
 
     print(f"\n{len(processes)} server(s) running. Press Ctrl+C to stop all.")
-    logger.debug(f"All process PIDs: {[p.pid for p in processes]}")
 
     def shutdown(sig, frame):
         print("\nShutting down servers...")
         for p in processes:
-            logger.info(f"Terminating {p.name} (pid={p.pid})")
             p.terminate()
         for p in processes:
             p.join(timeout=5)
             if p.is_alive():
-                logger.warning(f"{p.name} (pid={p.pid}) did not exit in time, killing")
                 p.kill()
-            else:
-                logger.info(f"{p.name} (pid={p.pid}) exited with code {p.exitcode}")
         sys.exit(0)
 
     signal.signal(signal.SIGINT, shutdown)
